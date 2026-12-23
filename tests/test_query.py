@@ -525,7 +525,7 @@ def test_order_by_event_time(demo):
             "filters": [{"field": "status", "op": "reached", "value": "viewed"}],
             "order_by_event": {"kind": "status_changed", "to": "viewed"}}
     ans = keeper(demo)[0].ask("가장 최근에 열람된 두 곳?", spec=spec, now=NOW)
-    assert [r["id"] for r in ans.result["rows"]] == ["app_o03", "app_o01"]  # 10/3, then the 10/2 tie by id
+    assert [r["id"] for r in ans.result["rows"]] == ["app_o03", "app_o02"]  # 10/3, then the 10/2 tie: recorded last
     assert "MAX(ev.at_utc)" in ans.sql
 
 

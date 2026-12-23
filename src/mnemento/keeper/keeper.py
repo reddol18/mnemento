@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from ..ledger import Ledger
+from ..ledger import Ledger, atomic
 from .llm import LLMAdapter
 from .drafts import draft_dictionary
 from .proposals import apply_proposal, draft_schema, organize_proposals
@@ -125,6 +125,7 @@ class Keeper:
 
         return Ingestor(self.ledger, self.llm).revert(batch_id)
 
+    @atomic
     def add_value_group(self, entity_type: str, field: str, phrase: str, values: list[str], *, approved_by: str,
                         user_answer: str) -> dict[str, Any]:
         """ADR-0028: a phrase that means several enum values ("주시 중" = watching + observe_only). Changes the user's

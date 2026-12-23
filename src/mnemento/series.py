@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .errors import MnementoError
-from .ledger import Ledger
+from .ledger import Ledger, atomic
 from .schema.definition import SchemaDef
 from .timeutil import format_instant, is_calendar_date, is_instant, now, parse_instant, utc_sort_key
 
@@ -108,6 +108,7 @@ def ingest(ledger: Ledger, type_: str, rows: list[dict[str, Any]], *, by: str, s
     return rep
 
 
+@atomic
 def revert_batch(ledger: Ledger, batch_id: str, *, at: str | None = None) -> dict[str, Any]:
     """Undo a whole batch: inserted points are removed, updated points get their previous values back. Refused when
     a later batch changed one of its points (revert that one first) — nothing is changed then."""

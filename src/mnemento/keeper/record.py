@@ -15,7 +15,7 @@ from .. import events as ev
 from ..errors import (ConflictError, DocumentValidationError, EntityExistsError, EntityNotFoundError,
                       EntityRetractedError, InvalidEventError, InvalidTimeError,
                       SchemaNotFoundError, UnknownFieldError)
-from ..ledger import ENTITY_ID_RE, Ledger
+from ..ledger import ENTITY_ID_RE, Ledger, atomic
 from ..timeutil import format_instant, now as tz_now
 from .identity import IdentityResolver
 from .llm import LLMAdapter, LLMError
@@ -91,6 +91,7 @@ class Recorder:
         res.trace = trace.finish().to_dict()
         return res
 
+    @atomic
     def _record(self, request, *, by, evidence, now, allow_new_type=True) -> RecordResult:
         try:
             req = request if isinstance(request, RecordRequest) else RecordRequest.model_validate(request)

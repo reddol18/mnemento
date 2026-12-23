@@ -258,6 +258,26 @@ For Claude Desktop, add the same command to `claude_desktop_config.json`:
     "env": { "MNEMENTO_DB": "/path/to/mnemento.db" } } } }
 ```
 
+### Optional: one server for all sessions
+
+By default every Claude Code session starts its own server process. With many sessions open at once, one shared server
+on `127.0.0.1` connects faster and needs far less memory: with 9 sessions 22 ms instead of 2.8 s, and 74 MB instead of
+945 MB (measured on Windows). It serves one database
+([ADR-0032](docs/adr/0032-many-calls-one-server.md)).
+
+```bash
+uv --directory /path/to/mnemento run mnemento-service install --db "$HOME/.mnemento/mnemento.db"   # again after an update
+uv --directory /path/to/mnemento run mnemento-service status       # or: uninstall
+```
+
+- `install` copies the program to `~/.mnemento/server`, fixes the settings there (database, schema folder, `MNEMENTO_*`
+  of the current shell) and prints the two `claude mcp` commands that switch Claude Code over. `uninstall` prints the way
+  back. To change a setting later, edit `settings.json` there and run `install` again.
+- On Windows a scheduled task starts it at logon and again within a minute if it dies. Elsewhere `install` prints the
+  start command for your own service manager.
+- Requests need a token (stored in `settings.json` and, after switching, in `~/.claude.json`); browsers are refused.
+- `ingest_preview` needs a full path there, because the server does not know which folder a session is in.
+
 ## Look at the data without an LLM (`mnemento-db`)
 
 The raw database keeps each record as a JSON document with codes and ids. `mnemento-db` finds your databases and
@@ -292,7 +312,7 @@ uv run python examples/demo_queries.py     # real LLM calls via the claude CLI, 
 
 Agents use the MCP server from a separate runtime worktree that is updated only when an issue is finished, so development never breaks their connection ([docs/RUNTIME.md](docs/RUNTIME.md)).
 
-Layout: `src/mnemento/` — `storage/` (SQLite, WAL, append-only events), `schema/` (dictionary + JSON Schema validation), `ledger.py` (record/replay API), `keeper/` (query pipeline, record tool, identity resolution, schema proposals, LLM adapters), `mcp_server.py`, `viewdb.py` (`mnemento-db`: find databases, readable views). Domain schemas live in `schemas/`. All example data is fictional.
+Layout: `src/mnemento/` — `storage/` (SQLite, WAL, append-only events), `schema/` (dictionary + JSON Schema validation), `ledger.py` (record/replay API), `keeper/` (query pipeline, record tool, identity resolution, schema proposals, LLM adapters), `mcp_server.py`, `shared.py` and `service.py` (`mnemento-service`: one server for all sessions), `viewdb.py` (`mnemento-db`: find databases, readable views). Domain schemas live in `schemas/`. All example data is fictional.
 
 ---
 
@@ -317,6 +337,8 @@ LLM 에이전트는 세션이 끝나면 잊습니다. Mnemento는 여러 에이�
   - 한계: D4는 형식 힌트가 B0·B1에만 주어진 하네스 편향이 있다. 10,000건에서는 생성기 별칭이 중복된다. 자세한 내용은 위 표와 [결과 노트](bench/results/v0-reduced-haiku/NOTES.md)에 있다.
 
 - **LLM 없이 데이터 보기(`mnemento-db`)**: 원본 DB는 기록이 JSON 문서 한 칸에 코드·id로 들어 있어 읽기 어렵다. `mnemento-db list`는 MCP 설정의 `MNEMENTO_DB`와 `~/.mnemento/*.db`에서 DB를 찾는다. `mnemento-db view <이름|번호>`는 스키마 사전으로 보기용 DB(`<DB 폴더>/views/<이름>-view.db`)를 만들어 연다. 이 DB에는 기록 종류마다 표가 하나씩 있다. 필드가 컬럼이고, 코드는 라벨(`saramin` → 사람인), 참조는 이름(`company_id` → 회사명이 든 `company` 컬럼)으로 보인다. `display_name` 컬럼에는 기록의 이름이 들어가고, 이름이 없는 기록(지원 건)은 회사명이 들어간다. 정정은 반영된 상태로 보이고, 무효화된 기록은 빼고 건수만 남긴다. 함께 들어 있는 표는 `_summary`(종류별 건수), `_fields`(필드 설명, schema/draft), `_history`(모든 이벤트), `_meta`다. 원본은 읽기 전용으로 열고 LLM은 쓰지 않는다. 보기용 DB는 `view`를 실행할 때마다 새로 만드는 스냅숏이고, MCP 세션은 이 파일을 읽지 않는다. `list`는 보기용 DB를 만든 시각을 보여 주고, 그 뒤 원본이 바뀌었으면 `(stale)`를 붙인다. `--scan DIR`을 주면 그 폴더 아래의 Mnemento DB(백업, 벤치마크)도 찾는다. `mnemento-db open`은 원본을 연다. 뷰어는 VS Code `code` 명령(SQLite 뷰어 확장과 함께), 없으면 시스템 기본 앱이다. `--no-open`은 만들기만 하고, `--out 파일`은 다른 위치에 만든다([ADR-0031](docs/adr/0031-readable-view-export.md)).
+
+- **모든 세션이 함께 쓰는 서버(선택, `mnemento-service`)**: 기본은 세션마다 서버 프로세스가 하나씩 뜬다. 세션을 많이 열어 두면 `127.0.0.1`의 서버 하나를 함께 쓰는 편이 가볍다. Windows에서 세션 9개로 재 보니 연결은 2.8초에서 22ms로, 메모리는 945MB에서 74MB로 줄었다. 서버 하나는 DB 하나를 맡는다. `mnemento-service install --db <파일>`은 프로그램을 `~/.mnemento/server`에 복사하고, 설정(DB, 스키마 폴더, 현재 셸의 `MNEMENTO_*`)을 그곳에 고정한 뒤, Claude Code를 바꾸는 `claude mcp` 명령 두 줄을 보여 준다. 저장소를 갱신했거나 그곳의 `settings.json`을 고쳤으면 `install`을 다시 실행한다. `status`는 상태를, `uninstall`은 되돌리는 명령을 보여 준다. Windows에서는 예약 작업이 로그온할 때 서버를 켜고, 죽으면 1분 안에 다시 켠다. 다른 운영체제에서는 시작 명령을 보여 준다. 요청에는 토큰이 필요하고(`settings.json`에 있고, 전환하면 `~/.claude.json`에도 저장된다) 브라우저의 요청은 거절한다. 서버는 세션이 어느 폴더에 있는지 모르므로 `ingest_preview`에는 전체 경로를 준다([ADR-0032](docs/adr/0032-many-calls-one-server.md)).
 
 설치(Claude Code): 위 `claude mcp add ...` 한 줄. 개발: `uv sync && uv run pytest`.
 현재 상태: v1.3(벤치마크 3회는 v1.1 기준). v1.2는 실제 기록으로 써 보며 나온 개선(답에 회사명 표시, 날짜·시각 정밀도)이고, v1.3은 "먼저 저장하고 나중에 정리"(스키마에 없는 필드·값도 저장하고 바로 조회, 정리는 사용자 승인)이다. v1.3은 회귀 측정만 했다. 이후 변경(작업 0008)도 회귀로만 확인하며, 그 ② 단계에서 벤치 답 변환기의 결함(평균을 묻는 질문에 개수 측정값이 함께 있으면 레코드 수를 기록)을 고쳤다. 이 결함 때문에 위 v3 표의 1,000건 M-haiku D5 오답 중 2건이 생겼다. frozen hash는 바뀌었고, 표의 점수는 측정한 그대로 둔다. 기획서는 [docs/PLAN.md](docs/PLAN.md), 설계 결정은 [docs/adr/](docs/adr/).

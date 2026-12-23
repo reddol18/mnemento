@@ -62,7 +62,8 @@ class Storage(ABC):
     # ---- transactions -------------------------------------------------------------------
     @abstractmethod
     def transaction(self) -> AbstractContextManager[None]:
-        """Exclusive write transaction. Nested use joins the outer transaction."""
+        """Exclusive write transaction of the calling thread. Nested use joins the outer transaction; when the inner part
+        fails only that part is undone (and, unless the caller handles the error, the outer one too)."""
 
     # ---- schemas ------------------------------------------------------------------------
     @abstractmethod

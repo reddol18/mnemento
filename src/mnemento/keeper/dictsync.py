@@ -21,7 +21,7 @@ import json
 from typing import Any
 
 from ..errors import SchemaDefinitionError
-from ..ledger import Ledger
+from ..ledger import Ledger, atomic
 from ..schema.definition import SchemaDef
 from ..timeutil import format_instant, now as tz_now
 
@@ -147,6 +147,7 @@ def pending(ledger: Ledger) -> list[dict[str, Any]]:
     return out
 
 
+@atomic
 def apply(ledger: Ledger, pid: str, *, approved_by: str, user_answer: str, items: list[str] | None = None,
           now: str | None = None) -> dict[str, Any]:
     if not (approved_by or "").strip() or not (user_answer or "").strip():

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+import weakref
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -216,22 +217,66 @@ class _Median:
         return v[mid] if len(v) % 2 else (v[mid - 1] + v[mid]) / 2
 
 
+class _Rows:
+    """A finished statement: every row is already read."""
+
+    def __init__(self, cur: sqlite3.Cursor):
+        self._rows, self.lastrowid, self.rowcount = cur.fetchall(), cur.lastrowid, cur.rowcount
+
+    def fetchall(self) -> list[sqlite3.Row]:
+        return self._rows
+
+    def fetchone(self) -> sqlite3.Row | None:
+        return self._rows[0] if self._rows else None
+
+    def __iter__(self) -> Iterator[sqlite3.Row]:
+        return iter(self._rows)
+
+
+class _OneForAll(sqlite3.Connection):
+    """The connection of a ":memory:" database, which cannot have a second one: a statement waits while another
+    thread is in a transaction."""
+
+    lock: Any = threading.RLock()  # replaced by the storage's own lock
+
+    def execute(self, sql, params=()):
+        with self.lock:
+            return _Rows(super().execute(sql, params))
+
+    def executemany(self, sql, params):
+        with self.lock:
+            return _Rows(super().executemany(sql, params))
+
+
+class _Connection:
+    """Closes its connection when the thread that owns it is gone."""
+
+    def __init__(self, conn: sqlite3.Connection):
+        self.conn = conn
+
+    def __del__(self) -> None:
+        self.conn.close()
+
+
 class SQLiteStorage(Storage):
+    """Safe to call from many threads (ADR-0032). Every thread has its own connection, so what it reads is committed or
+    its own, and what it writes is in no transaction but its own. Write transactions of one process take turns by a
+    lock, those of several processes by SQLite's (each waits up to 5 seconds)."""
+
     def __init__(self, path: str | Path = ":memory:"):
         if sqlite3.sqlite_version_info < MIN_SQLITE:
             raise RuntimeError(f"SQLite >= {'.'.join(map(str, MIN_SQLITE))} required")
         self.path = str(path)
         if self.path != ":memory:":
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        # isolation_level=None: we manage transactions explicitly (BEGIN IMMEDIATE).
-        self._conn = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.create_aggregate("MEDIAN", 1, _Median)  # ADR-0029: SQLite has no median
         self._lock = threading.RLock()
-        self._depth = 0
+        self._depth = 0  # of the thread that holds the lock
+        self._mine = threading.local()
+        self._open: weakref.WeakSet[_Connection] = weakref.WeakSet()
+        self._open_lock = threading.Lock()  # not the other one: a new thread may read during a transaction
+        self._closed = False
+        self._memory = self._connect() if self.path == ":memory:" else None
         self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.executescript(_DDL)
         ev_cols = {r["name"] for r in self._conn.execute("PRAGMA table_xinfo(events)")}
         if "at_precision" not in ev_cols:  # before ADR-0013 every event time was exact
@@ -241,26 +286,54 @@ class SQLiteStorage(Storage):
             self._conn.execute("ALTER TABLE entities ADD COLUMN reached TEXT NOT NULL DEFAULT '[]'")
             self.needs_rebuild = True
 
+    def _connect(self) -> _Connection:
+        # isolation_level=None: we manage transactions explicitly (BEGIN IMMEDIATE).
+        # check_same_thread=False: close() closes the connections of all threads
+        conn = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False,
+                               factory=_OneForAll if self.path == ":memory:" else sqlite3.Connection)
+        if isinstance(conn, _OneForAll):
+            conn.lock = self._lock
+        conn.row_factory = sqlite3.Row
+        conn.create_aggregate("MEDIAN", 1, _Median)  # ADR-0029: SQLite has no median
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        return _Connection(conn)
+
+    @property
+    def _conn(self) -> sqlite3.Connection:
+        """The connection of this thread."""
+        if self._memory is not None:
+            return self._memory.conn
+        mine = getattr(self._mine, "own", None)
+        if mine is None:
+            with self._open_lock:
+                if self._closed:
+                    raise sqlite3.ProgrammingError("the database is closed")
+                mine = self._mine.own = self._connect()
+                self._open.add(mine)
+        return mine.conn
+
     # ---- transactions -------------------------------------------------------------------
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
         with self._lock:
-            outer = self._depth == 0
-            if outer:
-                self._conn.execute("BEGIN IMMEDIATE")
+            conn, outer, mark = self._conn, self._depth == 0, f"depth_{self._depth}"
+            conn.execute("BEGIN IMMEDIATE" if outer else f"SAVEPOINT {mark}")
             self._depth += 1
             try:
                 yield
-            except BaseException:
-                self._depth -= 1
-                if outer:
-                    self._conn.execute("ROLLBACK")
+                conn.execute("COMMIT" if outer else f"RELEASE {mark}")
+            except BaseException:  # a failed COMMIT as well: it can leave the transaction open
+                if conn.in_transaction:  # some errors (disk full) have ended it already
+                    if outer:
+                        conn.execute("ROLLBACK")
+                    else:
+                        conn.execute(f"ROLLBACK TO {mark}")
+                        conn.execute(f"RELEASE {mark}")
                 raise
-            else:
+            finally:
                 self._depth -= 1
-                if outer:
-                    self._conn.execute("COMMIT")
 
     # ---- schemas ------------------------------------------------------------------------
 
@@ -436,7 +509,7 @@ class SQLiteStorage(Storage):
 
     def schema_changes(self, entity_type: str | None = None) -> list[dict[str, Any]]:
         where, params = ("WHERE entity_type = ?", [entity_type]) if entity_type else ("", [])
-        rows = self._conn.execute(f"SELECT * FROM schema_changes {where} ORDER BY applied_at", params).fetchall()
+        rows = self._conn.execute(f"SELECT * FROM schema_changes {where} ORDER BY applied_at, rowid", params).fetchall()
         return [{**dict(r), "summary": json.loads(r["summary"])} for r in rows]
 
     def get_cached_plan(self, key: str) -> str | None:
@@ -504,8 +577,9 @@ class SQLiteStorage(Storage):
 
     def list_batches(self, type_: str | None = None) -> list[dict[str, Any]]:
         where, params = ("WHERE type = ?", [type_]) if type_ else ("", [])
+        # rowid: batches written within one tick of the clock keep their order (ids are random)
         rows = self._conn.execute(f"SELECT id, type, at, by, source, inserted, updated, unchanged, reverted_at "
-                                  f"FROM ingest_batches {where} ORDER BY at, id", params).fetchall()
+                                  f"FROM ingest_batches {where} ORDER BY at, rowid", params).fetchall()
         return [dict(r) for r in rows]
 
     def mark_batch_reverted(self, batch_id: str, at: str) -> None:
@@ -526,11 +600,14 @@ class SQLiteStorage(Storage):
         self._conn.execute("DELETE FROM entities")
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
-        """Raw read access (diagnostics/tests)."""
+        """One raw statement. Writes belong in transaction()."""
         return self._conn.execute(sql, params).fetchall()
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock, self._open_lock:
+            self._closed = True
+            for c in [self._memory] if self._memory else list(self._open):
+                c.conn.close()
 
 
 # ---- helpers ------------------------------------------------------------------------------

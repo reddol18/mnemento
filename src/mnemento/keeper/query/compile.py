@@ -166,7 +166,9 @@ class Compiler:
             if spec.order_by_event is not None:
                 direction = "DESC" if spec.descending else "ASC"
                 when = self._event_time(spec.order_by_event, "MAX" if spec.descending else "MIN")
-                order = f"{when} {direction} NULLS LAST, id"  # records without an exact time go last
+                # records without an exact time go last; at the same time, the recording order decides
+                seq = self._event_seq(spec.order_by_event, direction)
+                order = f"{when} {direction} NULLS LAST, {seq} {direction}, id"
             else:
                 order = self._order(spec, default=self.default_order)
             order_params, self.params = self.params, []
@@ -287,6 +289,18 @@ class Compiler:
     def _event_time(self, ref: EventRef, agg: str = "MIN", day: bool = False) -> str:
         """Earliest (MIN) or latest (MAX) UTC time of a matching, non-voided event of the entity; day=True: the
         local date (as written) of the earliest one."""
+        where = self._event_where(ref)
+        if day:
+            return f"(SELECT substr(ev.at, 1, 10) FROM events ev WHERE {where} ORDER BY ev.at_utc LIMIT 1)"
+        return f"(SELECT {agg}(ev.at_utc) FROM events ev WHERE {where})"
+
+    def _event_seq(self, ref: EventRef, direction: str) -> str:
+        """Recording number of the earliest (ASC) or latest (DESC) matching event: orders records whose events have
+        the same time."""
+        return (f"(SELECT ev.seq FROM events ev WHERE {self._event_where(ref)} "
+                f"ORDER BY ev.at_utc {direction}, ev.seq {direction} LIMIT 1)")
+
+    def _event_where(self, ref: EventRef) -> str:
         conds = ["ev.entity_id = entities.id", f"ev.kind = {self._bind_raw(ref.kind)}",
                  "ev.id IN (SELECT value FROM json_each(entities.event_ids))",
                  "ev.at_precision = 'time'"]  # only exact event times (ADR-0013)
@@ -295,9 +309,7 @@ class Compiler:
             conds.append(f"json_extract(ev.payload, '$.to') = {self._bind_raw(statuses[0])}")
         elif statuses:  # e.g. "until the result": passed or rejected (issue #16)
             conds.append(f"json_extract(ev.payload, '$.to') IN ({', '.join(self._bind_raw(s) for s in statuses)})")
-        if day:
-            return f"(SELECT substr(ev.at, 1, 10) FROM events ev WHERE {' AND '.join(conds)} ORDER BY ev.at_utc LIMIT 1)"
-        return f"(SELECT {agg}(ev.at_utc) FROM events ev WHERE {' AND '.join(conds)})"
+        return " AND ".join(conds)
 
     def _bind_raw(self, v: Any) -> str:
         self.params.append(v)
@@ -347,6 +359,13 @@ class EventsCompiler(Compiler):
             conds = " AND ".join(sub.cond(f) for f in spec.record_filters)
             where.append(f"entity_id IN (SELECT id FROM entities WHERE type = ? AND retracted = 0 AND {conds})")
         return where
+
+    def _order(self, spec: QuerySpec, default: str, groups: list[str] | None = None,
+               measures: list[str] | None = None) -> str:
+        if spec.mode == "list" and spec.order_by == "at":  # event ids are random: seq says which came later
+            direction = "DESC" if spec.descending else "ASC"
+            return f"{self.col('at')} {direction}, seq {direction}"
+        return super()._order(spec, default, groups, measures)
 
     def col(self, fname: str) -> str:
         return self._COLS[fname]

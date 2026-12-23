@@ -16,7 +16,11 @@ class SchemaRegistry:
     def __init__(self, storage: Storage, tz: str = DEFAULT_TZ):
         self._storage = storage
         self._tz = tz
-        self._cache: dict[tuple[str, int], SchemaDef] = {}
+        # checking a definition costs far more than reading it, and every question reads all of them. Always compared
+        # with the stored definition: a registration can be rolled back, and other processes register too
+        self._parsed: dict[tuple[str, int], tuple[dict[str, Any], SchemaDef]] = {}
+        self.load_notes: list[str] = []  # what load_dir did not apply, and why
+        self.skipped_files: dict[str, dict[str, Any]] = {}  # organized types whose file differs (ADR-0023)
 
     def register(self, definition: SchemaDef | dict[str, Any], *, allow_gap: bool = False) -> SchemaDef:
         """Register a new schema or a new version of an existing one.
@@ -54,7 +58,6 @@ class SchemaRegistry:
             )
             for fname in schema.indexed_fields:
                 self._storage.ensure_indexed_field(fname)
-        self._cache[(schema.name, schema.version)] = schema
         return schema
 
     def bump(self, definition: SchemaDef | dict[str, Any]) -> SchemaDef:
@@ -66,15 +69,15 @@ class SchemaRegistry:
         return self.register(schema.with_version(latest.version + 1))
 
     def get(self, name: str, version: int | None = None) -> SchemaDef:
-        if version is not None and (name, version) in self._cache:
-            return self._cache[(name, version)]
         record = self._storage.get_schema(name, version)
         if record is None:
             what = f"{name} v{version}" if version else name
             raise SchemaNotFoundError(f"schema not registered: {what}")
-        schema = SchemaDef.from_dict(record.definition)
-        self._cache[(schema.name, schema.version)] = schema
-        return schema
+        key = (record.name, record.version)
+        known = self._parsed.get(key)
+        if known is None or known[0] != record.definition:
+            known = self._parsed[key] = (record.definition, SchemaDef.from_dict(record.definition))
+        return known[1]
 
     def history(self, name: str) -> list[SchemaRecord]:
         return self._storage.list_schema_versions(name)
@@ -91,8 +94,8 @@ class SchemaRegistry:
           source, and a differing file is not applied (ADR-0018). The skipped files are in `load_notes`.
         """
         out = []
-        self.load_notes: list[str] = []
-        self.skipped_files: dict[str, dict[str, Any]] = {}  # organized types whose file differs (ADR-0023)
+        notes: list[str] = []
+        skipped: dict[str, dict[str, Any]] = {}
         names = set(self.names())
         for path in sorted(Path(directory).glob("*.json")):
             d = json.loads(path.read_text(encoding="utf-8"))
@@ -102,13 +105,14 @@ class SchemaRegistry:
                 organized = bool(self._storage.schema_changes(d["name"]))
                 if fv < latest.version or (organized and SchemaDef.from_dict(d).to_dict() != latest.to_dict()):
                     if fv >= latest.version or organized:
-                        self.load_notes.append(
+                        notes.append(
                             f"{d['name']}: {path.name} v{fv} not applied; the database keeps v{latest.version}"
                             + (" (organized by the user; its improvements are offered by propose_schema)"
                                if organized else ""))
                     if organized:
-                        self.skipped_files[d["name"]] = d
+                        skipped[d["name"]] = d
                     out.append(latest)
                     continue
             out.append(self.register(d, allow_gap=True))
+        self.load_notes, self.skipped_files = notes, skipped  # at the end: other threads may be reading them
         return out

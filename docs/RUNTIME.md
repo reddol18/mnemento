@@ -39,7 +39,13 @@ git -C ../mnemento-runtime merge --ff-only main
 uv --directory ../mnemento-runtime sync
 ```
 
-Sessions pick the new code up on their next MCP start (`/mcp` reconnect in Claude Code). If the new runtime misbehaves,
-go back with `git -C ../mnemento-runtime reset --hard <previous commit>` and `uv sync`; record why in the issue.
+With the shared server (ADR-0032) also run `uv --directory ../mnemento-runtime run mnemento-service install`: it copies the
+program from the runtime folder, so the server and the programs that import Mnemento from the runtime's `.venv` are on the
+same commit. `mnemento-service status` shows the installed commit and says when the folder has moved on. Open sessions
+notice nothing except calls made in the seconds of the restart.
+
+Sessions with their own process pick the new code up on their next MCP start (`/mcp` reconnect in Claude Code). If the new runtime misbehaves,
+go back with `git -C ../mnemento-runtime reset --hard <previous commit>` and `uv sync` (and `mnemento-service install`, if
+that commit has it); record why in the issue.
 
 Never edit files inside `mnemento-runtime/`, and never run `pytest` or benchmarks there.

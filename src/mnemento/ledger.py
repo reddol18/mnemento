@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 import uuid
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,17 @@ from .storage.sqlite import SQLiteStorage
 from .timeutil import DEFAULT_TZ, format_instant, now, parse_instant, utc_sort_key
 
 ENTITY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+
+
+def atomic(fn):
+    """The whole call is one write transaction: what it checks still holds when it writes, and it writes everything or
+    nothing (ADR-0032). The first argument is a Ledger or has one as `.ledger`. Never for a call that asks a model."""
+
+    @wraps(fn)
+    def call(owner, *args, **kwargs):
+        with getattr(owner, "ledger", owner).storage.transaction():
+            return fn(owner, *args, **kwargs)
+    return call
 
 
 class Ledger:

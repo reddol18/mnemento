@@ -10,12 +10,17 @@ Configuration (environment variables):
   MNEMENTO_THINKING_TOKENS  thinking budget for the LLM (0 disables thinking)
   MNEMENTO_TZ       user time zone (default: Asia/Seoul)
   MNEMENTO_QUERY_LOG  off | on (default) | <max rows> — local log of every question (ADR-0015)
+  MNEMENTO_CLAUDE   the `claude` program to call (default: the one on PATH)
+
+This module serves one session over stdio; shared.py serves all sessions of a user over HTTP (ADR-0032).
 """
 
 from __future__ import annotations
 
 import os
+import sqlite3
 import sys
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +28,7 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 
+from .errors import MnementoError
 from .keeper import ClaudeCLIAdapter, Keeper
 from .ledger import Ledger
 from .timeutil import DEFAULT_TZ
@@ -50,6 +56,9 @@ INSTRUCTIONS = """Mnemento is a shared, structured record book. Use it instead o
   interpretation changed between askings (diverging). It is kept in the local database only."""
 
 
+RUNNING: set[object] = set()  # tool calls in progress (the shared server lets them finish before it stops)
+
+
 def _int_env(name: str) -> int | None:
     v = os.environ.get(name)
     return int(v) if v not in (None, "") else None
@@ -60,15 +69,36 @@ def _client_name(ctx: Context | None) -> str | None:
         info = ctx.request_context.session.client_params.client_info  # type: ignore[union-attr]
         return f"{info.name}/{info.version}" if getattr(info, "version", None) else info.name
     except Exception:  # noqa: BLE001 — no request context, or the client did not say
+        request = _http_request(ctx)  # the shared server keeps no sessions: only the request itself says who asks
+        return (request.headers.get("user-agent") or "").split(" ")[0][:80] or None if request is not None else None
+
+
+def _http_request(ctx: Context | None) -> Any:
+    """None on stdio."""
+    try:
+        return ctx.request_context.request  # type: ignore[union-attr]
+    except Exception:  # noqa: BLE001 — called without a request
         return None
+
+
+def _schema_dir() -> str:
+    return os.environ.get("MNEMENTO_SCHEMAS") or (str(_REPO_SCHEMAS) if _REPO_SCHEMAS.is_dir() else "")
+
+
+def _schema_files() -> list[tuple[str, int, int]]:
+    """Changes when a schema file is added, removed or written."""
+    try:
+        with os.scandir(_schema_dir() or os.devnull) as files:
+            return sorted((f.name, f.stat().st_mtime_ns, f.stat().st_size) for f in files if f.name.endswith(".json"))
+    except OSError:
+        return []
 
 
 def build_keeper() -> Keeper:
     db = os.environ.get("MNEMENTO_DB") or str(Path.home() / ".mnemento" / "mnemento.db")
     tz = os.environ.get("MNEMENTO_TZ", DEFAULT_TZ)
     ledger = Ledger.open(db, tz=tz)
-    schema_dir = os.environ.get("MNEMENTO_SCHEMAS") or (str(_REPO_SCHEMAS) if _REPO_SCHEMAS.is_dir() else "")
-    if schema_dir:
+    if schema_dir := _schema_dir():
         ledger.schemas.load_dir(schema_dir)
         for note in ledger.schemas.load_notes:  # stdout carries the MCP protocol
             print(f"mnemento: {note}", file=sys.stderr)
@@ -76,14 +106,27 @@ def build_keeper() -> Keeper:
     if os.environ.get("MNEMENTO_LLM", "claude-cli") == "claude-cli":
         llm = ClaudeCLIAdapter(model=os.environ.get("MNEMENTO_MODEL", "sonnet"),
                                effort=os.environ.get("MNEMENTO_EFFORT") or None,
-                               max_thinking_tokens=_int_env("MNEMENTO_THINKING_TOKENS"))
+                               max_thinking_tokens=_int_env("MNEMENTO_THINKING_TOKENS"),
+                               executable=os.environ.get("MNEMENTO_CLAUDE") or None)
     return Keeper(ledger, llm)
 
 
 def create_server(keeper: Keeper) -> MCPServer:
-    mcp = MCPServer("mnemento", instructions=INSTRUCTIONS, version="0.1.0")
+    # subscriptions: nothing here ever changes the tool list, and an open stream would make a restart visible
+    mcp = MCPServer("mnemento", instructions=INSTRUCTIONS, version="0.1.0", subscriptions=False)
 
-    @mcp.tool()
+    def tool(fn):
+        @wraps(fn)
+        def call(*args, **kwargs):
+            me = object()
+            RUNNING.add(me)
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                RUNNING.discard(me)
+        return mcp.tool()(call)
+
+    @tool
     def query(question: str, spec: dict[str, Any] | None = None, narrate: bool = False,
               by: str | None = None, ctx: Context | None = None) -> dict[str, Any]:
         """Answer a question from the record book with evidence.
@@ -95,7 +138,7 @@ def create_server(keeper: Keeper) -> MCPServer:
         """
         return keeper.ask(question, spec=spec, narrate=narrate, caller=by or _client_name(ctx)).to_dict()
 
-    @mcp.tool()
+    @tool
     def query_log(view: str = "recent", n: int = 20, since: str | None = None,
                   path: str | None = None) -> dict[str, Any]:
         """Look back at earlier questions: interpretation, QuerySpec, SQL and parameters, result count,
@@ -113,13 +156,13 @@ def create_server(keeper: Keeper) -> MCPServer:
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
 
-    @mcp.tool()
+    @tool
     def purge_query_log(before: str | None = None) -> dict[str, Any]:
         """Delete query log entries asked before `before` (ISO 8601), or all of them when omitted.
         Only when the user asks for it. Recorded facts are not touched."""
         return {"deleted": keeper.purge_query_log(before)}
 
-    @mcp.tool()
+    @tool
     def record(
         by: str,
         entity_type: str | None = None,
@@ -168,7 +211,7 @@ def create_server(keeper: Keeper) -> MCPServer:
                "schema_draft": schema_draft, "new_type": new_type or None}
         return keeper.record({k: v for k, v in req.items() if v is not None}, by=by, evidence=evidence).to_dict()
 
-    @mcp.tool()
+    @tool
     def record_series(by: str, entity_type: str, points: list[dict[str, Any]], source: str) -> dict[str, Any]:
         """Record measurements over time for a series type (list_schemas shows kind "series", its key fields,
         time field and measures), e.g. [{"person": "A", "measured_on": "2026-07-01", "kg": 70.2}].
@@ -183,7 +226,7 @@ def create_server(keeper: Keeper) -> MCPServer:
         except Exception as exc:  # SeriesError, unknown type
             raise ToolError(str(exc)) from exc
 
-    @mcp.tool()
+    @tool
     def revert_series_batch(batch_id: str) -> dict[str, Any]:
         """Undo a whole series batch: its new points are removed, updated points get their previous values.
         Refused when a later batch changed the same points (revert that one first). Only when the user asks."""
@@ -192,22 +235,24 @@ def create_server(keeper: Keeper) -> MCPServer:
         except Exception as exc:
             raise ToolError(str(exc)) from exc
 
-    @mcp.tool()
+    @tool
     def ingest_preview(text: str | None = None, path: str | None = None, source: str = "text",
-                       exclude: list[str] | None = None) -> dict[str, Any]:
+                       exclude: list[str] | None = None, ctx: Context | None = None) -> dict[str, Any]:
         """Turn notes that mix facts with rules and prose (e.g. a memory folder) into records — PREVIEW ONLY,
-        nothing is written. Give `text`, or `path` (a file, or a folder of .md/.txt files; `exclude` skips file
-        names). The preview lists, per chunk, whether it holds data; the records found (each value checked
+        nothing is written. Give `text`, or the full `path` (a file, or a folder of .md/.txt files; `exclude` skips
+        file names). The preview lists, per chunk, whether it holds data; the records found (each value checked
         against a quote from the text — values without evidence are dropped and listed); facts repeated in
         several places merged; conflicting repeats; facts already recorded; new record types with a suggested
         schema; and the chunks kept only as notes. Show the user `summary`, the ambiguous list and the conflicts,
         then ingest_apply with their answer. Costs LLM calls (about one per 15 chunks per stage)."""
+        if path and not Path(path).is_absolute() and _http_request(ctx) is not None:
+            raise ToolError("give the full path: this server is shared and does not know the folder you are in")
         try:
             return keeper.ingest_preview(text=text, path=path, source=source, exclude=exclude)
         except Exception as exc:  # IngestError, ValueError, OSError
             raise ToolError(str(exc)) from exc
 
-    @mcp.tool()
+    @tool
     def ingest_apply(preview_id: str, approved_by: str, user_answer: str) -> dict[str, Any]:
         """Write exactly one preview as one ingest batch — ONLY after the user agreed to that preview. New entity
         types become draft types (approve them later with apply_schema_proposal). Returns batch_id."""
@@ -216,7 +261,7 @@ def create_server(keeper: Keeper) -> MCPServer:
         except Exception as exc:
             raise ToolError(str(exc)) from exc
 
-    @mcp.tool()
+    @tool
     def ingest_revert(batch_id: str) -> dict[str, Any]:
         """Undo one ingest batch: its records are retracted (history kept) and its series points reverted.
         Only when the user asks."""
@@ -225,7 +270,7 @@ def create_server(keeper: Keeper) -> MCPServer:
         except Exception as exc:
             raise ToolError(str(exc)) from exc
 
-    @mcp.tool()
+    @tool
     def get_entity(entity_id: str) -> dict[str, Any]:
         """Current state of one record (after corrections/retractions)."""
         e = keeper.get_entity(entity_id)
@@ -233,7 +278,7 @@ def create_server(keeper: Keeper) -> MCPServer:
             raise ToolError(f"no such record: {entity_id}")
         return e
 
-    @mcp.tool()
+    @tool
     def history(entity_id: str) -> dict[str, Any]:
         """Every event of one record, including corrections and retractions, in recording order."""
         events = keeper.history(entity_id)
@@ -241,13 +286,13 @@ def create_server(keeper: Keeper) -> MCPServer:
             raise ToolError(f"no such record: {entity_id}")
         return {"entity_id": entity_id, "events": events}
 
-    @mcp.tool()
+    @tool
     def list_schemas(name: str | None = None) -> dict[str, Any]:
         """Record types with their fields, descriptions and allowed values, plus drafts (unregistered fields
         and values already in use) and the history of organize approvals."""
         return {"schemas": keeper.list_schemas(name)}
 
-    @mcp.tool()
+    @tool
     def apply_schema_proposal(
         proposal_id: str,
         approved_by: str,
@@ -282,7 +327,7 @@ def create_server(keeper: Keeper) -> MCPServer:
         except Exception as exc:  # SchemaDefinitionError, BreakingSchemaChangeError
             raise ToolError(str(exc)) from exc
 
-    @mcp.tool()
+    @tool
     def add_value_group(entity_type: str, field: str, phrase: str, values: list[str], approved_by: str,
                         user_answer: str) -> dict[str, Any]:
         """Teach the dictionary that one phrase means several allowed values of an enum field, e.g. "주시 중" =
@@ -294,7 +339,7 @@ def create_server(keeper: Keeper) -> MCPServer:
         except Exception as exc:
             raise ToolError(str(exc)) from exc
 
-    @mcp.tool()
+    @tool
     def propose_schema(entity_type: str | None = None, samples: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         """Schema proposals (never applied automatically).
 
@@ -314,23 +359,35 @@ def create_server(keeper: Keeper) -> MCPServer:
 class LazyKeeper:
     """Builds the Keeper on the first tool call, not before the MCP handshake: opening the database and loading the
     schema files can wait on another writer, and a client gives up on a server that does not answer in time
-    (CONNECT_TIMEOUT seen 2026-10-12). The build time goes to stderr."""
+    (CONNECT_TIMEOUT seen 2026-10-12). The build time goes to stderr.
+
+    Before every later call it looks whether the schema files changed, so a server that runs for weeks sees new ones."""
 
     def __init__(self, factory=build_keeper):
         import threading
 
         self._factory = factory
         self._keeper: Keeper | None = None
+        self._files: list[tuple[str, int, int]] = []
         self._lock = threading.Lock()
 
     def _get(self) -> Keeper:
         with self._lock:
+            files = _schema_files()
             if self._keeper is None:
                 import time
 
                 t0 = time.perf_counter()
                 self._keeper = self._factory()
                 print(f"mnemento: ready in {time.perf_counter() - t0:.2f}s", file=sys.stderr)
+            elif files != self._files:
+                try:
+                    self._keeper.ledger.schemas.load_dir(_schema_dir())
+                except (ValueError, MnementoError) as exc:  # e.g. still being written: seen again when it changes
+                    print(f"mnemento: schema files not read again: {type(exc).__name__}", file=sys.stderr)
+                except sqlite3.OperationalError:  # another process is writing: at the next call
+                    return self._keeper
+            self._files = files
             return self._keeper
 
     def __getattr__(self, name: str):

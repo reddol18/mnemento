@@ -16,7 +16,7 @@ import copy
 from typing import Any
 
 from ..errors import SchemaDefinitionError
-from ..ledger import Ledger
+from ..ledger import Ledger, atomic
 from ..schema.definition import NAME_RE, SchemaDef
 from ..timeutil import format_instant, now as tz_now
 from .drafts import draft_dictionary, similar_names
@@ -164,6 +164,7 @@ def _final_definition(name: str, version: int, proposal: dict[str, Any], descrip
     return out
 
 
+@atomic
 def apply_type_proposal(ledger: Ledger, pid: str, *, approved_by: str, user_answer: str,
                         descriptions: dict[str, str] | None = None, labels: dict[str, dict[str, list[str]]] | None = None,
                         index: list[str] | None = None, description: str | None = None,

@@ -13,6 +13,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,6 +21,13 @@ from typing import Any, Callable, Protocol
 
 from ..errors import MnementoError
 from .trace import LLMUsage
+
+
+# `claude` processes at the same time, for all callers of this process (one preview uses 4 at most). The others wait.
+MAX_PARALLEL = 6
+_slots = threading.BoundedSemaphore(MAX_PARALLEL)
+# Windows: a server without a console would otherwise open a window for every call
+_NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
 
 class LLMError(MnementoError):
@@ -57,7 +65,7 @@ class ClaudeCLIAdapter:
         self.timeout_s = timeout_s
 
     def complete_json(self, *, system: str, prompt: str, schema: dict[str, Any], stage: str) -> LLMResult:
-        with tempfile.TemporaryDirectory(prefix="mnemento-llm-") as tmp:
+        with _slots, tempfile.TemporaryDirectory(prefix="mnemento-llm-") as tmp:
             sys_file = Path(tmp) / "system.txt"
             sys_file.write_text(system, encoding="utf-8")
             cmd = [
@@ -81,7 +89,7 @@ class ClaudeCLIAdapter:
             try:
                 proc = subprocess.run(
                     cmd, input=prompt, capture_output=True, text=True, encoding="utf-8",
-                    cwd=self.workdir or tmp, timeout=self.timeout_s, env=env,
+                    cwd=self.workdir or tmp, timeout=self.timeout_s, env=env, **_NO_WINDOW,
                 )
             except subprocess.TimeoutExpired as exc:
                 raise LLMError(f"claude CLI timed out after {self.timeout_s}s") from exc

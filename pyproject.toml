@@ -11,7 +11,7 @@ authors = [
 requires-python = ">=3.11"
 dependencies = [
     "jsonschema>=4.26.0",
-    "mcp>=2.2",
+    "mcp>=2.4",
     "tzdata>=2026.4",
 ]
 
@@ -23,6 +23,7 @@ Issues = "https://github.com/reddol18/mnemento/issues"
 [project.scripts]
 mnemento-mcp = "mnemento.mcp_server:main"
 mnemento-db = "mnemento.viewdb:main"
+mnemento-service = "mnemento.service:main"
 
 [build-system]
 requires = ["uv_build>=0.12.22,<0.13.0"]

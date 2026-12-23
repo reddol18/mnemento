@@ -184,7 +184,7 @@ class QueryLog:
                 f"json_group_array(result_total) AS totals, json_group_array(id) AS ids, "
                 f"MAX(interpretation) AS interpretation, json_group_array(DISTINCT path) AS paths "
                 f"FROM query_log WHERE question_norm = ? AND sql IS NOT NULL {cond} "
-                "GROUP BY sql ORDER BY last_asked DESC", [g["question_norm"], *params])
+                "GROUP BY sql ORDER BY last_asked DESC, MAX(id) DESC", [g["question_norm"], *params])
             groups.append({"question_norm": g["question_norm"], "variants": [
                 {**v, "totals": json.loads(v["totals"]), "ids": json.loads(v["ids"]),
                  "paths": json.loads(v["paths"])} for v in variants]})

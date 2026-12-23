@@ -9,7 +9,7 @@ from typing import Any
 import hashlib
 import json
 
-from ..ledger import Ledger
+from ..ledger import Ledger, atomic
 from ..schema.definition import NAME_RE, SchemaDef
 from ..timeutil import is_calendar_date, is_instant
 from .kind import judge_kind
@@ -91,6 +91,7 @@ def organize_proposals(ledger: Ledger, entity_type: str | None = None) -> list[d
     return out
 
 
+@atomic
 def apply_proposal(ledger: Ledger, proposal_id: str, *, approved_by: str, user_answer: str,
                    descriptions: dict[str, str] | None = None, labels: dict[str, dict[str, list[str]]] | None = None,
                    merges: dict[str, str] | None = None, index: list[str] | None = None,

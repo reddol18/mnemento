@@ -28,7 +28,7 @@ from datetime import datetime
 from typing import Any
 
 from ..errors import MnementoError, SchemaNotFoundError
-from ..ledger import Ledger
+from ..ledger import Ledger, atomic
 from ..schema.definition import NAME_RE, SchemaDef
 from ..timeutil import format_instant, now as tz_now
 from .identity import IdentityResolver
@@ -535,9 +535,10 @@ class Ingestor:
         return self._store(pv, trace)
     def _store(self, pv: Preview, trace: Trace) -> dict[str, Any]:
         d = pv.to_dict()
-        self.ledger.storage.execute(
-            "INSERT INTO ingest_previews (id, created_at, content) VALUES (?, ?, ?)",
-            (pv.id, pv.created_at, json.dumps(d, ensure_ascii=False)))
+        with self.ledger.storage.transaction():
+            self.ledger.storage.execute(
+                "INSERT INTO ingest_previews (id, created_at, content) VALUES (?, ?, ?)",
+                (pv.id, pv.created_at, json.dumps(d, ensure_ascii=False)))
         return d
 
     # -- LLM calls: parallel, cached (a re-run resumes), retried; a batch that still fails is reported, not fatal --
@@ -583,8 +584,10 @@ class Ingestor:
                     out[i] = r.data
                     trace.add_llm(r.usage)
                     self.spent += float(getattr(r.usage, "cost_usd", 0) or 0)
-                    self.ledger.storage.execute("INSERT OR REPLACE INTO ingest_llm_cache (key, data) VALUES (?, ?)",
-                                                (keys[i], json.dumps(r.data, ensure_ascii=False)))
+                    with self.ledger.storage.transaction():
+                        self.ledger.storage.execute(
+                            "INSERT OR REPLACE INTO ingest_llm_cache (key, data) VALUES (?, ?)",
+                            (keys[i], json.dumps(r.data, ensure_ascii=False)))
                 done += 1
                 self._progress(f"{label}: {done}/{len(jobs)}")
         return out
@@ -770,6 +773,7 @@ class Ingestor:
             r["siblings"] = sorted({o for s in r["spans"] for o in by_span[s] if o != r["rid"]})
 
     # -- 7. apply / revert --
+    @atomic
     def apply(self, preview_id: str, *, approved_by: str, user_answer: str, by: str = "ingest",
               now: datetime | None = None) -> dict[str, Any]:
         from ..series import ingest as series_ingest
@@ -816,22 +820,22 @@ class Ingestor:
             if rep.batch_id is None:
                 raise IngestError(f"series rows rejected: {rep.rejected[:3]}")
             series_batches.append(rep.batch_id)
-        with self.ledger.storage.transaction():
-            for r in pv["records"]:
-                if r.get("entity_id"):
-                    for s in r["spans"]:
-                        self.ledger.storage.execute(
-                            "INSERT INTO ingest_spans (span_id, entity_id, batch_id) VALUES (?, ?, ?)",
-                            (s, r["entity_id"], batch))
-            self.ledger.storage.execute(
-                "INSERT INTO text_ingests (id, preview_id, at, by, approved_by, user_answer, entity_ids, "
-                "series_batches, new_types, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (batch, preview_id, at, by, approved_by, user_answer, json.dumps(entity_ids),
-                 json.dumps(series_batches), json.dumps(created_types), json.dumps(pv["notes"], ensure_ascii=False)))
-            self.ledger.storage.execute("UPDATE ingest_previews SET applied_as = ? WHERE id = ?", (batch, preview_id))
+        for r in pv["records"]:
+            if r.get("entity_id"):
+                for s in r["spans"]:
+                    self.ledger.storage.execute(
+                        "INSERT INTO ingest_spans (span_id, entity_id, batch_id) VALUES (?, ?, ?)",
+                        (s, r["entity_id"], batch))
+        self.ledger.storage.execute(
+            "INSERT INTO text_ingests (id, preview_id, at, by, approved_by, user_answer, entity_ids, "
+            "series_batches, new_types, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (batch, preview_id, at, by, approved_by, user_answer, json.dumps(entity_ids),
+             json.dumps(series_batches), json.dumps(created_types), json.dumps(pv["notes"], ensure_ascii=False)))
+        self.ledger.storage.execute("UPDATE ingest_previews SET applied_as = ? WHERE id = ?", (batch, preview_id))
         return {"batch_id": batch, "records": len(entity_ids), "series_batches": series_batches,
                 "new_types": created_types, "notes_kept": len(pv["notes"])}
 
+    @atomic
     def revert(self, batch_id: str, *, by: str = "ingest", now: datetime | None = None) -> dict[str, Any]:
         from ..series import revert_batch
 
